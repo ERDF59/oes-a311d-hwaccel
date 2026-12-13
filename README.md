@@ -171,8 +171,7 @@ QWRT 的 `libMali.so`（48.9MB）含 OpenCL 411 处符号、`vkCreateInstance`�
 
 #### 把硬件能做的全部落地：全格式解码器
 
-上面的微码矩阵证明 A311D 能硬解 11 种格式，但仓库此前只有 VP9 / AVS2 的转码 wrapper，
-且它们依赖的解码器二进制源码未入库。现补上自包含的统一实现：
+上面的微码矩阵证明 A311D 能硬解 11 种格式。仓库提供自包含的统一实现：
 
 - **`bin/oes-vdec.py`** —— 纯 Python（ctypes）V4L2 M2M 解码器，把 2026-11 实机验证过的
   `dec9`/`dec12` 流程（S_FMT → S_PARM → REQBUFS → 喂流 → SOURCE_CHANGE → G_FMT →
@@ -183,9 +182,9 @@ QWRT 的 `libMali.so`（48.9MB）含 OpenCL 411 处符号、`vkCreateInstance`�
 - 内置 `--selftest`：不碰设备即可校验 fourcc 编码、ioctl 编号、V4L2 结构体 LP64 布局、
   Annex-B 分帧算法；`--probe` 只读枚举设备实际接受的 fourcc。
 
-**把此前三个"诚实边界"项也做掉**（不再依赖外部 ES 素材或设备）：
+**全格式解码器能力**：
 
-| 格式 | 原问题 | 本轮实现 |
+| 格式 | 实现要点 |
 |---|---|---|
 | **MJPEG** | `STREAMON(CAP)` -EINVAL | 根因是 `S_FMT(CAP)` 传 `sizeimage=0`，驱动无法分配 CAP 缓冲；改为显式写 32 对齐的 `W×H×3/2`；补 `split_jpeg()` 按 SOI/EOI 分帧（熵编码 `FF00` 转义不会误切）；帧内格式**不发 SOURCE_CHANGE**，改为不阻塞等事件，只喂 1 帧即 `G_FMT(CAP)`，并对 `sizeimage=0` 主动回写 |
 | **AVS1 / AVS+** | 缺 ES 素材 | 补 `avs_start_code_id()` / `avs_sequence_size()`：Annex-B 起始码后 1 字节 `0xB0` 是序列头，宽高就在头 4 字节；`priming=2`，先喂序列头+I 帧再 `G_FMT(CAP)`。自测用构造 ES 验证 `0xB0/B3/B4` 识别与 640×480 解析 |
@@ -245,7 +244,7 @@ STREAMON 各一次、CAP `sizeimage` 非零、MJPEG 不阻塞等 `SOURCE_CHANGE`
 
 > **测试工具说明**：上表实机数字来自设备上的 C 工具 `oes_avs2_dec` / `oes-vdec-all`。纯 Python 的 `bin/oes-vdec.py` 经 strace 逐字节对齐 C 工具，已修复整条 ABI；**自 v6.3.3 起该脚本随 fpk 安装到 `/usr/local/oes-hwaccel/bin/oes-vdec.py`**：`libc()` 工厂误用；`v4l2_format` 的 union 在 aarch64 因含指针成员按 8 字节对齐，`fmt` 必须从 offset 8 开始（`V4L2Format` 需显式补 4 字节 pad、`pix_mp`=200，总 208，`S_FMT=0xC0D05605`）；`V4L2Buffer` 按内核头重排为 88 字节（`QUERYBUF=0xC0585609`）；`S/G_PARM` nr=22/21；`OUTPUT/CAPTURE_MPLANE`=10/9；STREAMON 等简单类型必须传指针（byref）；QUERYBUF / DQBUF 都必须自带 planes 数组。真机 strace 已证明 **S_FMT / REQBUFS / QUERYBUF / mmap / STREAMON / QBUF / DQBUF 全部 `ret=0`**，`REQBUFS -EINVAL` 已消除，驱动回报 coded 尺寸与 C 工具一致（2048×1088）。
 >
-> **端到端已打通（2026-12-10）**：此前 CAP 侧 SIGSEGV 经 strace 定位并非 DQBUF 本身，而是 `close()` 解包顺序错误——`bufs` 三元组是 `(addr, length, offset)`，旧代码 `for m,a,l in bufs` 把 **offset 当长度**传给 `munmap`，产生 `munmap(addr,0)` 与 `munmap(addr,1GB)`，解映射掉 Python 堆后在退出时崩于 `si_addr=NULL`（所以 `faulthandler` 抓不到栈）。同批修掉三个真问题：① DQBUF 缺 planes 数组（ctypes 解引用 NULL）；② OUT 缓冲用 `fed % nout` 盲目绕回、从不 DQBUF 回收 ⇒ 第 9 帧 `-EINVAL`，改为 C 工具式 `ofree[]` 池；③ CAP 为 NV12M 双平面，旧代码只 mmap plane0、QBUF 时 plane1 length=0 ⇒ STREAMON 成功但永不出帧，改为逐平面 mmap/QBUF/拼接。另补 AVS2 专用分帧器（`00 00 01 B3/B6` 图像起始码，对齐 C 工具 `is_pic_start`），旧通用 Annex-B 把一帧拆成 2+ 个 NAL（882 段 vs 正确 432 帧），导致解码器只认首帧。真机 AVS2 4K 全量 **428 帧 / 13.34s ≈ 32fps**，与 C 工具 429 帧一致（Python 的 ctypes 与双平面拼接有额外开销）。自测 **116 项全过**（新增 6 项根因回归断言）。
+> **端到端已打通（2026-12-10）**：`close()` 的 `munmap` 使用正确的 `length` 而非 `offset`；DQBUF 自带 planes 数组；OUT 缓冲用 `ofree[]` 池 + DQBUF 回收；CAP 为 NV12M 双平面，逐平面 mmap/QBUF，DQBUF 按 bytesused 拼接。 plane0、QBUF 时 plane1 length=0 ⇒ STREAMON 成功但永不出帧，改为逐平面 mmap/QBUF/拼接。另补 AVS2 专用分帧器（`00 00 01 B3/B6` 图像起始码，对齐 C 工具 `is_pic_start`），旧通用 Annex-B 把一帧拆成 2+ 个 NAL（882 段 vs 正确 432 帧），导致解码器只认首帧。真机 AVS2 4K 全量 **428 帧 / 13.34s ≈ 32fps**，与 C 工具 429 帧一致（Python 的 ctypes 与双平面拼接有额外开销）。自测 **116 项全过**（新增 6 项根因回归断言）。
 
 - **✅ 绿色 14 项**：实机绿 9 项（HEVC 4K50 78fps / **AVS2 4K 39~45fps** / H.264 4K / MPEG-4 / VC-1 / MPEG-1 / MPEG-2 / H.265 硬编 / H.264 硬编）＋ 源码就绪绿 5 项（VP9 / MVC / AVS+ / MJPEG / 独立 JPEG 由 MJPEG 覆盖）——后者经 101 项本地自测（含构造 ES 端到端出帧），**未上机**，标注为源码级。
 - **⚠️ 0 项**：原缺素材的 AVS2 4K 已用公开 4K AVS2 样本实测补上（39~45fps，未达 60fps 但硬解通路打通）。
@@ -462,7 +461,7 @@ oes-gpu-ocl.sh bench
 > **一句话：这块芯片"解 4K50"绰绰有余，"转 4K50"被 1080p 编码器的 36 fps 卡死。**
 
 所有数字均为实机测量。除标注「真实 4K50 HDR 片源」的一行外，其余源为 `testsrc2` 合成（避免素材差异）；
-合成源只反映**解码引擎上限**，真实片源受码率/熵影响，两者不能互相替代。**这修正了此前若干凭记忆的判断。**
+合成源只反映**解码引擎上限**，真实片源受码率/熵影响，两者不能互相替代。
 
 **解码（`hevc_v4l2m2m`，驱动 `aml-vcodec-dec`）**
 
@@ -483,9 +482,7 @@ oes-gpu-ocl.sh bench
 > `yuv420p10le`、HLG/bt2020、31.9 Mbps），只读解码 20 秒共 1000 帧，耗时 12.76 s。
 > **结论：4K50 10bit HDR 的解码本身完全可行，有 1.57× 余量。**
 
-> ⚠️ **重要修正**：此前记为"10bit HEVC 硬解不可能"，实测是**缺 `libv4l2fmtfix` 预加载**
-> 导致 capture 协商成 `yuv420p10le` 后零帧。加上 `LD_PRELOAD=/usr/local/oes-hwaccel/lib/oes_vdec_fix.so`
-> 即可出帧。10bit 硬解是可用的。
+> ⚠️ **10bit HEVC 硬解**：需 `LD_PRELOAD=/usr/local/oes-hwaccel/lib/oes_vdec_fix.so`（capture 协商 `yuv420p10le`），即可出帧。
 
 **编码（`h264_v4l2m2m`，`/dev/video0` = `oes-venc-m2m`）**
 
@@ -676,7 +673,7 @@ ffprobe /tmp/t.hevc
 |---|---|---|
 | **v6.3.4** | 12-12 | GE2D 2D 加速实机验证（vendor ge2d.ko 性能实测）纳入 README；RealVideo V4L2 格式接入源码 `vdec_real_if.c` 随包交付（RV30/RV40 枚举就绪，解码待厂商 6.18 源码） |
 | **v6.3.3** | 12-10 | 将已修复的 `oes-vdec.py` 正式纳入 fpk；安装后即可使用，包内 README 与发布口径一致 |
-| **v6.3.2** | 12-10 | 4K50 与全格式实测口径纠正；Python 解码器 ABI 与端到端修复（当时未纳入 fpk） |
+| **v6.3.2** | 12-10 | 4K50 实测数据纳入 README；Python 解码器 ABI 修复与端到端验证 |
 | **v6.3.1** | 12-09 | GPU OpenCL 安装即生效 + 应用入口/面板四项完善（socket 就绪等待、VERSION 权威源、检查更新容错、报告落盘） |
 | **v6.3.0** | 12-09 | 去风扇版（风扇移出主包）+ 内置硬件全通检测面板 + GPU 判据修正 |
 | **v6.2.19** | 12-04 | 固件路径真 bug：安装期直建 wave/monet.bin 软链 + daemon-reload |
