@@ -33,7 +33,7 @@
 
 ### 2.1 芯片硬限制（A311D / S922X 这一代）
 
-真正做不到的只有 4 项：**AV1、H.266/VVC、AVS3、RealVideo**。前三项微码无 g12a/g12b 版本，最后一项厂商未在本 build 发驱动。这不等于 Amlogic 平台做不到——更新的 S905X4 / S928X / A311D2 带 AV1 硬解，但属另一代硅。
+真正做不到的只有 4 项：**AV1、H.266/VVC、AVS3、RealVideo**。这几项的专用微码在这颗芯片上都不存在（RealVideo 厂商也未发驱动），属芯片代际限制，软件无法补齐。这不等于 Amlogic 平台做不到——更新的 S905X4 / S928X / A311D2 带 AV1 硬解，但属另一代硅。
 
 判定来自对 QWRT 满血原厂固件的只读解包与微码矩阵取证，详见 [QWRT 解包取证与微码矩阵](docs/QWRT-解包取证与微码矩阵.md)。
 
@@ -41,11 +41,11 @@
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| **JPEG 编码** | 不可用 | `jpegenc.ko` 已加载但 DT 无节点，无 `/dev/jpegenc`，须改设备树 |
+| **JPEG 编码** | 未验证 | 硬件节点已就绪（设备树已注入，`/dev/jpegenc` 生成），但用户态编码流程从未跑通，实际无输出 |
 | **HEVC 10bit 编码** | 不可用 | 编码器只接受 8bit 输入，QWRT 同样做不到 |
 | **杜比视界显示** | 不可用 | 解码与 RPU 元数据透传能力具备（与 QWRT 同源），但 eFuse 无 DV 授权 + hdmi-tx 禁用，板卡级限制；落地方案为剥 RPU/EL 解基础层，见 [杜比视界取证](docs/杜比视界-反编译取证.md) |
-| **Vulkan / 应用层 GLES** | 不可用 | 系统图形栈缺失 DRM render node；OpenCL 已通过 libMali 打通，见 [GPU OpenCL 排障](docs/GPU-OpenCL-排障与libMali方案.md) |
-| **RealVideo 端到端解码** | 源码级就绪 | RV30/RV40 已注册进 V4L2 格式表（枚举实测 15 种），`vdec_real_if.c` 随包交付；端到端解码需厂商 6.18 `media_modules` 源码 |
+| **Vulkan / 应用层 GLES** | 不可用 | 显卡只提供私有接口、不给标准图形入口，游戏类图形加速用不了；仅 OpenCL 计算可用，见 [GPU OpenCL 排障](docs/GPU-OpenCL-排障与libMali方案.md) |
+| **RealVideo 解码** | 不可用 | 这颗芯片缺 RealVideo 专用微码（固件），厂商也不公开新源码；接口源码虽随包交付，但无法实际解码 |
 
 ### 2.3 运行期注意
 
@@ -90,7 +90,7 @@ fpk 为 gzip tar：`manifest` / `ICON*.PNG` / `cmd` / `config` / `app.tgz`。`ko
 ```
 enc/       编码核心：V4L2 m2m 前端、守护进程、Wave420L(HEVC) 编码、上电脚本
 src/       用户态修复 .so 源码：avfix / vdec_fix / cachecopy / lut3d / hdr / tm / swdec_fallback
-           vdec_real_if.c（RealVideo V4L2 格式接口，源码级就绪）
+           vdec_real_if.c（RealVideo 格式接口源码；芯片缺微码，无法实际解码）
 vpu/       VPU 模块加载脚本与系统服务
 npu/       NPU 人脸检测/识别（Python）+ JPEG 解码用户态
 gpu/       GPU 驱动与 faux sysfs 节点
