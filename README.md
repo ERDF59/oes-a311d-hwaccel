@@ -4,7 +4,7 @@
 
 仓库里是源码和做法，[Releases](https://github.com/wangjunbo0625/oes-a311d-hwaccel/releases/latest) 里有打好的 fpk，在应用中心选「手动安装」就能装。面向 fnOS 1.2.x（Debian 12 底座，内核 6.18.18 的 c1151 / c1191 / c1278）。OES Plus 用的 S922X 没有 NPU，框架会自动跳过那部分。
 
-当前版本 v6.3.4（2026-12-12）。应用内的「检查更新」读的就是上面那个 release 列表。
+当前版本 v6.3.5（2026-12-14）。应用内的「检查更新」读的就是上面那个 release 列表。
 
 ## 能力
 
@@ -161,13 +161,14 @@ ffprobe /tmp/t.hevc
 
 ## 版本
 
-111 个交付版本，2026-09-29 到 2026-12-12。按代折叠，默认展开最近一代。
+112 个交付版本，2026-09-29 到 2026-12-14。按代折叠，默认展开最近一代。
 
 <details open>
-<summary><b>六代 · v6.0.0 – v6.3.4</b>（2026-11-28 ~ 12-12）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测</sub></summary>
+<summary><b>六代 · v6.0.0 – v6.3.5</b>（2026-11-28 ~ 12-14）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈</sub></summary>
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v6.3.5** | 12-14 | vendor 解码模块自愈：安装时校验并还原被改坏的 `decoder_common.ko` / `amvdec_ports.ko` |
 | **v6.3.4** | 12-12 | GE2D 实机验证数据写进 README；RealVideo 接入源码随包 |
 | **v6.3.3** | 12-10 | `oes-vdec.py` 正式纳入 fpk |
 | **v6.3.2** | 12-10 | 4K50 实测数据进 README；Python 解码器 ABI 修复与端到端验证 |
