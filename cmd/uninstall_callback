@@ -460,7 +460,8 @@ rm -f /etc/systemd/system/oes-cma-guard.timer /etc/systemd/system/oes-cma-guard.
 rm -f /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf \
       /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf.* 2>/dev/null
 rmdir /etc/systemd/system/mediasrv.service.d 2>/dev/null
-rm -f "$KOLIB/oes_vdec_fix.so" "$KOLIB/oes_avfix.so" "$KOLIB/oes_hdr_fix.so" "$KOLIB/oes_swdec_fallback.so" "$KOLIB/oes_cachecopy.so" 2>/dev/null
+rm -f "$KOLIB/oes_vdec_fix.so" "$KOLIB/oes_avfix.so" "$KOLIB/oes_hdr_fix.so" "$KOLIB/oes_swdec_fallback.so" "$KOLIB/oes_cachecopy.so" \
+      "$KOLIB/oes_hwdec_inject.so" "$KOLIB/oes_hwenc_redirect.so" 2>/dev/null
 rm -f "$BASE/cma-guard.sh" 2>/dev/null
 systemctl daemon-reload 2>/dev/null
 systemctl restart mediasrv 2>/dev/null || true

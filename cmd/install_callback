@@ -2813,13 +2813,16 @@ log "[MEDIAFIX] ---- mediasrv 解码契约修复层 + CMA 水位守护 ----"
 #   停掉 + 原子替换后，下方 4.10 节的 restart 会把它重新拉起（配置不变）。
 _stop_users
 _HAVE_LIB=0
-for _so in oes_vdec_fix oes_avfix oes_hdr_fix oes_swdec_fallback oes_cachecopy; do
+# ★ v6.3.6：注入层（8bit 硬解，默认关闭）与硬编重定向正式入包
+for _so in oes_vdec_fix oes_avfix oes_hdr_fix oes_swdec_fallback oes_cachecopy oes_hwdec_inject oes_hwenc_redirect; do
     case "$_so" in
         oes_vdec_fix)          _src="$T/lib/oes_vdec_fix.so" ;;
         oes_avfix)             _src="$T/lib/oes_avfix.so" ;;
         oes_hdr_fix)           _src="$T/lib/oes_hdr_fix.so" ;;
         oes_swdec_fallback)    _src="$T/lib/oes_swdec_fallback.so" ;;
         oes_cachecopy)         _src="$T/lib/oes_cachecopy.so" ;;
+        oes_hwdec_inject)      _src="$T/lib/oes_hwdec_inject.so" ;;
+        oes_hwenc_redirect)    _src="$T/lib/oes_hwenc_redirect.so" ;;
     esac
     # ★ v5.4.0：旧写法 `[ -f ] && _ai .. && log ".." && _HAVE_LIB=1` 把功能状态标志
     #   `_HAVE_LIB` 挂在 log() 的返回码之后 —— log() 一旦返回非 0（tee/追加失败等），
@@ -2843,7 +2846,8 @@ fi
 #   静态链进 oes_hdr_fix.so（不是独立 .so），源码 .c/.h 一并留档。
 mkdir -p "$STATE/src"
 # v5.1.0：oes_lut3d_gpu（HDR 色调映射 GPU 后端）一并留档
-for _c in oes_vdec_fix oes_avfix oes_hdr_fix oes_swdec_fallback oes_cachecopy oes_tm oes_lut3d oes_lut3d_gpu; do
+# v6.3.6：注入层与硬编重定向源码一并留档
+for _c in oes_vdec_fix oes_avfix oes_hdr_fix oes_swdec_fallback oes_cachecopy oes_tm oes_lut3d oes_lut3d_gpu oes_hwdec_inject oes_hwenc_redirect; do
     [ -f "$T/src/$_c.c" ] && cp -f "$T/src/$_c.c" "$STATE/src/$_c.c" 2>/dev/null
     [ -f "$T/src/$_c.h" ] && cp -f "$T/src/$_c.h" "$STATE/src/$_c.h" 2>/dev/null
 done
@@ -2989,7 +2993,21 @@ if [ "$_HAVE_LIB" = 1 ] && [ -f "$T/vpu/mediasrv-vdecfix.conf" ]; then
     [ -f /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf ] \
         && oes_bak /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf oes-vdec-fix.conf.pre391 "上一版本安装的 mediasrv drop-in"
     install -m 0644 "$T/vpu/mediasrv-vdecfix.conf" /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf \
-        && log "[MEDIAFIX] 已安装 mediasrv drop-in（LD_PRELOAD=/usr/local/oes-hwaccel/lib/oes_vdec_fix.so）"
+        && log "[MEDIAFIX] 已安装 mediasrv drop-in（LD_PRELOAD 含 7 层：inject+hwenc_redirect+五 shim）"
+    # ★ v6.3.6：链校验 —— conf 模板写死 7 个 .so，若某个落位失败（损坏/缺包），
+    #   LD_PRELOAD 引用缺失文件会让 mediasrv 起不来。校验后剔除缺失项再启用。
+    _missing=0
+    for _lso in oes_hwdec_inject oes_hwenc_redirect oes_vdec_fix oes_hdr_fix oes_avfix oes_swdec_fallback oes_cachecopy; do
+        [ -f "$KOLIB/$_lso.so" ] || { _missing=1; log "[MEDIAFIX][注意] $_lso.so 未就位，将从 LD_PRELOAD 链剔除"; }
+    done
+    if [ "$_missing" = 1 ]; then
+        _keep=""
+        for _lso in oes_hwdec_inject oes_hwenc_redirect oes_vdec_fix oes_hdr_fix oes_avfix oes_swdec_fallback oes_cachecopy; do
+            [ -f "$KOLIB/$_lso.so" ] && _keep="${_keep:+$_keep:}/usr/local/oes-hwaccel/lib/$_lso.so"
+        done
+        sed -i "s|^Environment=LD_PRELOAD=.*|Environment=LD_PRELOAD=$_keep|; /^Environment=OES_HWDEC_INJECT/d" /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf 2>/dev/null
+        log "[MEDIAFIX] LD_PRELOAD 链已按实际就位情况收敛为：$_keep"
+    fi
     systemctl daemon-reload 2>/dev/null
     # ★★ v3.9.3：mediasrv 只在启动时探测一次 V4L2 M2M 编解码器节点。
     #   若 /dev/video0（硬编节点）此刻尚未出现，它会记 `encoder ''` + `gpu enable:false`
