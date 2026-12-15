@@ -4,7 +4,7 @@
 
 仓库里是源码和做法，[Releases](https://github.com/wangjunbo0625/oes-a311d-hwaccel/releases/latest) 里有打好的 fpk，在应用中心选「手动安装」就能装。面向 fnOS 1.2.x（Debian 12 底座，内核 6.18.18 的 c1151 / c1191 / c1278）。OES Plus 用的 S922X 没有 NPU，框架会自动跳过那部分。
 
-当前版本 v6.3.5（2026-12-14）。应用内的「检查更新」读的就是上面那个 release 列表。
+当前版本 v6.3.6（2026-12-15）。应用内的「检查更新」读的就是上面那个 release 列表。
 
 ## 能力
 
@@ -15,6 +15,7 @@
 | NPU | 相册人脸检测与识别，单次推理 5.7～5.9ms | galcore 6.4.6 适配 6.18 的电源与内存模型 |
 | GPU | Mali-G52 OpenCL 3.0；1080p tonemap 4.9ms、4K 缩到 1080p 3.3ms | 同芯片的 `libMali.so` 注册成 ICD，安装时自动部署 |
 | 前端 | 资源管理页显示 GPU/VPU、硬件全通检测、检查更新 | 运行时注入，不改原厂文件；面板走 unix socket |
+| 影视转码 8bit 硬解 | mediasrv 转码链的 8bit H.264 解码可选走 VPU 硬解（默认关闭） | `lib/oes_hwdec_inject.so` 注入层，find_decoder 代理 + REFRAME，实测短片 vdec 中断铁证 |
 
 几个实测数字，完整的在[编解码实测数据](docs/编解码实测数据.md)：
 
@@ -43,6 +44,7 @@ AV1、H.266/VVC、AVS3、RealVideo 这四种，芯片里没有对应的解码微
 - HEVC 8bit 只在冷态稳定。连续快速建拆会话会撞上守护进程的让路租约，表现为下一轮 0 字节，等几十秒自己恢复。
 - 系统自带的 ffmpeg 不认 AVS2。要么自己编 ffmpeg，要么用独立的 `avs2dec` 做离线转码。
 - 前端注入依赖页面结构。fnOS 升级会改 chunk 名和模块导出顺序，锚点得重新定位。
+- 影视转码的 8bit H.264 原生硬解（v6.3.6 起）**默认关闭**：mediasrv 转码走「整片预热再编码」架构，长片（预热超过约 40 秒）会撞 worker 40 秒超时。短片（720p/1080p/4K ≤40s）实测稳定——需要时把 mediasrv drop-in 里的 `OES_HWDEC_INJECT=0` 改成 `1` 再重启 mediasrv 即可开启，长片记得改回 0。
 
 ### 硬件覆盖情况
 
@@ -161,13 +163,14 @@ ffprobe /tmp/t.hevc
 
 ## 版本
 
-112 个交付版本，2026-09-29 到 2026-12-14。按代折叠，默认展开最近一代。
+112 个交付版本，2026-09-29 到 2026-12-15。按代折叠，默认展开最近一代。
 
 <details open>
-<summary><b>六代 · v6.0.0 – v6.3.5</b>（2026-11-28 ~ 12-14）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈</sub></summary>
+<summary><b>六代 · v6.0.0 – v6.3.6</b>（2026-11-28 ~ 12-15）<br/><sub>通用机型探测 / NPU 恢复 / HEVC 硬编 / OpenCL / 应用入口与面板 / Python 解码器随包 / GE2D 实测 / vendor 模块自愈 / 8bit 硬解注入层</sub></summary>
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v6.3.6** | 12-15 | 影视转码 8bit H.264 原生硬解注入层随包（默认关闭，长片预热超时边界见「跑起来要注意」）；硬编重定向正式入包；关闭态回归验证通过 |
 | **v6.3.5** | 12-14 | vendor 解码模块自愈：安装时校验并还原被改坏的 `decoder_common.ko` / `amvdec_ports.ko` |
 | **v6.3.4** | 12-12 | GE2D 实机验证数据写进 README；RealVideo 接入源码随包 |
 | **v6.3.3** | 12-10 | `oes-vdec.py` 正式纳入 fpk |
