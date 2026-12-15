@@ -3008,6 +3008,15 @@ if [ "$_HAVE_LIB" = 1 ] && [ -f "$T/vpu/mediasrv-vdecfix.conf" ]; then
         sed -i "s|^Environment=LD_PRELOAD=.*|Environment=LD_PRELOAD=$_keep|; /^Environment=OES_HWDEC_INJECT/d" /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf 2>/dev/null
         log "[MEDIAFIX] LD_PRELOAD 链已按实际就位情况收敛为：$_keep"
     fi
+    # ★ v6.3.7：注入层默认开启。v27 自带 B 帧检测（H.264 NAL slice_type，Exp-Golomb）——
+    #   无 B 帧流走「硬解+硬编」，有 B 帧流自动降级「软解+硬编」，长片不再撞 worker 40s 超时。
+    #   模板若仍写 OES_HWDEC_INJECT=0，这里统一改为 1（需要强制关硬解时仍可手动改回 0）。
+    if grep -q '^Environment=OES_HWDEC_INJECT=' /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf 2>/dev/null; then
+        sed -i 's|^Environment=OES_HWDEC_INJECT=.*|Environment=OES_HWDEC_INJECT=1|' /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf
+    else
+        printf '\nEnvironment=OES_HWDEC_INJECT=1\n' >> /etc/systemd/system/mediasrv.service.d/oes-vdec-fix.conf
+    fi
+    log "[MEDIAFIX] OES_HWDEC_INJECT=1（v27 B帧自动降级：无B帧硬解 / 有B帧软解+硬编）"
     systemctl daemon-reload 2>/dev/null
     # ★★ v3.9.3：mediasrv 只在启动时探测一次 V4L2 M2M 编解码器节点。
     #   若 /dev/video0（硬编节点）此刻尚未出现，它会记 `encoder ''` + `gpu enable:false`
@@ -3037,6 +3046,41 @@ if [ "$_HAVE_LIB" = 1 ] && [ -f "$T/vpu/mediasrv-vdecfix.conf" ]; then
     esac
 else
     log "[MEDIAFIX][注意] 缺 lib/ 或 drop-in 模板，跳过 mediasrv 修复层"
+fi
+
+# =============================================================== 4.85 影视 GPU 开关自愈（v6.3.7）
+# 现场反馈「装完 fpk 硬件检测没了 / 硬件检测全绿但影视还是不转码」的真因：
+#   mediasrv 启动探测失败（硬编节点还没就绪）时，会把 /usr/trim/etc/mediasrv.conf
+#   回写成 gpu.enable=false。之后探针（VPU/NPU/GPU）照样全绿，但影视走软编。
+# 这里安装收尾回读：若 conf 仍是 false，重写为 true 并以 selectedGpuSequence=2
+# （指向不存在的卡号，触发 mediasrv 内部「自动挑第一张可用卡」分支）重启 mediasrv。
+if [ -f /usr/trim/etc/mediasrv.conf ]; then
+    if ! grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' /usr/trim/etc/mediasrv.conf 2>/dev/null; then
+        log "[MEDIAFIX] mediasrv.conf gpu.enable 被回写成 false —— 重新置 true 并重启 mediasrv"
+        python3 - /usr/trim/etc/mediasrv.conf <<'PYGPUEN' 2>&1 | sed 's/^/      /' >> "$LOG_FILE"
+import json, io, sys
+p = sys.argv[1]
+try:
+    d = json.load(io.open(p, encoding='utf-8'))
+except Exception:
+    d = {}
+d.setdefault('cpu', {})['allowDecoding'] = True
+d['cache'] = d.get('cache') or '/vol1/mediasrv.transcode'
+g = d.setdefault('gpu', {})
+g['enable'] = True
+g['selectedGpuSequence'] = 2
+g['selectedGpuList'] = [{"sequence": 2, "vendorId": 65535, "deviceId": 0}]
+io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
+print('mediasrv.conf -> gpu.enable=true / selectedGpuSequence=2')
+PYGPUEN
+        systemctl restart mediasrv 2>/dev/null
+        sleep 3
+    fi
+    _ge2=$(grep -E 'gpu enable' /usr/trim/logs/mediasrv.log 2>/dev/null | tail -1)
+    case "$_ge2" in
+        *'gpu enable: true'*) log "[MEDIAFIX] 影视 GPU 加速链路：gpu enable: true ✅" ;;
+        *) log "[MEDIAFIX][注意] 影视 GPU 加速仍为 false：$_ge2（重启后 oes-boot-guard 会再自愈一次）" ;;
+    esac
 fi
 
 # [v6.3.0] 风扇控制已移除，改用独立「OES 风扇管控」App，本包不再接管热控/风扇。
@@ -4095,20 +4139,48 @@ AREOF
             ;;
     esac
     if [ ! -f /usr/local/oes-hwaccel/oes-boot-guard.sh ] || \
-       ! grep -q 'kernelfile' /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null; then
+       ! grep -q 'kernelfile' /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null || \
+       ! grep -q 'gpu-enable-heal' /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null; then
         cat > /usr/local/oes-hwaccel/oes-boot-guard.sh <<'BGUARD'
 #!/bin/sh
-# OES 开机兜底：清理 pending + 校正内核启动项
+# OES 开机兜底：清理 pending + 校正内核启动项 + 影视 GPU 开关自愈(v6.3.7 gpu-enable-heal)
 rm -f /var/lib/oes-hwaccel/auto-reboot.pending 2>/dev/null
 KV="$(uname -r)"
 case "$KV" in
   6.18.18.c[0-9]*-trim)
     FE=/boot/fnEnv.txt
-    [ -f "$FE" ] && [ -f "/boot/vmlinuz-$KV" ] || exit 0
-    grep -qx "kernelfile=vmlinuz-$KV" "$FE" || \
-      sed -i "s|^kernelfile=.*|kernelfile=vmlinuz-$KV|" "$FE" 2>/dev/null
+    if [ -f "$FE" ] && [ -f "/boot/vmlinuz-$KV" ]; then
+      grep -qx "kernelfile=vmlinuz-$KV" "$FE" || \
+        sed -i "s|^kernelfile=.*|kernelfile=vmlinuz-$KV|" "$FE" 2>/dev/null
+    fi
     ;;
 esac
+# v6.3.7 gpu-enable-heal：影视 GPU 加速开关自愈。
+#   mediasrv 开机探测时硬编节点尚未就绪 ⇒ 会把 mediasrv.conf 回写成 gpu.enable=false，
+#   之后探针全绿但影视走软编。等 /dev/video0 就绪 + mediasrv 起来后回读，
+#   仍是 false 就改回 true（selectedGpuSequence=2 触发自动选卡）并重启 mediasrv。
+_gpi=0
+while [ "$_gpi" -lt 30 ] && [ ! -c /dev/video0 ]; do sleep 2; _gpi=$((_gpi+1)); done
+sleep 5
+_c=/usr/trim/etc/mediasrv.conf
+if [ -f "$_c" ] && ! grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' "$_c" 2>/dev/null; then
+    python3 - "$_c" <<'PY' 2>/dev/null
+import json, io, sys
+p = sys.argv[1]
+try:
+    d = json.load(io.open(p, encoding='utf-8'))
+except Exception:
+    d = {}
+d.setdefault('cpu', {})['allowDecoding'] = True
+d['cache'] = d.get('cache') or '/vol1/mediasrv.transcode'
+g = d.setdefault('gpu', {})
+g['enable'] = True
+g['selectedGpuSequence'] = 2
+g['selectedGpuList'] = [{"sequence": 2, "vendorId": 65535, "deviceId": 0}]
+io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
+PY
+    systemctl restart mediasrv 2>/dev/null
+fi
 exit 0
 BGUARD
         chmod 0755 /usr/local/oes-hwaccel/oes-boot-guard.sh 2>/dev/null

@@ -186,6 +186,51 @@ def collect():
               www.strip() or "未检出注入目录（fnOS 升级后可能需重注）"))
     groups["七、面板与前端注入"] = g
 
+    # ---------- 8. 飞牛应用适配：影视 / 相册 ----------
+    # 硬件"探针全通"不等于"飞牛应用在用"。影视走 mediasrv 的 GPU 加速链路
+    # （mediasrv.conf 的 gpu.enable 开关 + 启动日志的 gpu enable 判定 + 进程内
+    # 的 LD_PRELOAD 注入链），相册走 NPU（人脸/属性）+ 硬解缩略图。这里补上
+    # 应用级的判据：mediasrv 一旦把 gpu.enable 回写成 false，硬件检测全绿
+    # 但影视转码仍然走软编。
+    g = []
+    rc, msvc = run("systemctl is-active mediasrv", 15)
+    g.append(("mediasrv 服务", "PASS" if msvc.strip() == "active" else "FAIL",
+              "mediasrv.service = " + (msvc.strip() or "未知")))
+    rc, mconf = run("cat /usr/trim/etc/mediasrv.conf 2>/dev/null", 10)
+    gen = None
+    try:
+        gen = json.loads(mconf).get("gpu", {}).get("enable")
+    except Exception:
+        pass
+    g.append(("影视 GPU 加速开关", "PASS" if gen is True else "FAIL",
+              "mediasrv.conf gpu.enable=%s（须为 true，影视才会走硬件转码）" % gen))
+    rc, gelog = run("grep -E 'gpu enable:' /usr/trim/logs/mediasrv.log 2>/dev/null | tail -1", 10)
+    g.append(("mediasrv 识别硬件加速", "PASS" if "gpu enable: true" in gelog else "FAIL",
+              (gelog.strip()[-160:] if gelog.strip() else "未检出 gpu enable 日志")))
+    rc, sock = run("ls /run/mediasrv.socket /var/run/mediasrv.socket 2>/dev/null | head -1", 10)
+    g.append(("mediasrv 转码 socket", "PASS" if sock.strip() else "FAIL",
+              sock.strip() or "缺失（影视通过 /run/mediasrv.socket 调转码）"))
+    rc, psout = run("ps -eo args 2>/dev/null | grep -E 'trim-media|trim-photos' | grep -v grep", 15)
+    for label, pat in (("飞牛影视进程", "trim-media"), ("飞牛相册进程", "trim-photos")):
+        ok = pat in psout
+        g.append((label, "PASS" if ok else "WARN",
+                  "运行中" if ok else "未发现 %s 进程" % pat))
+    # 影视硬解/硬编注入链：mediasrv 进程的 LD_PRELOAD 是否真的挂上
+    rc, mpid = run("pidof mediasrv | awk '{print $1}'", 10)
+    chain = ""
+    if mpid.strip():
+        rc, chain = run("tr '\\0' '\\n' < /proc/%s/environ 2>/dev/null | grep '^LD_PRELOAD='" % mpid.strip(), 10)
+    has_dec = "oes_hwdec_inject" in chain
+    has_enc = "oes_hwenc_redirect" in chain
+    g.append(("影视硬解注入链", "PASS" if has_dec else "WARN",
+              "已挂 oes_hwdec_inject" if has_dec else "mediasrv 未挂 oes_hwdec_inject（影视走软解）"))
+    g.append(("影视硬编重定向", "PASS" if has_enc else "WARN",
+              "已挂 oes_hwenc_redirect" if has_enc else "mediasrv 未挂 oes_hwenc_redirect（影视软编）"))
+    npu_ok = "VERDICT=NPU_READY" in raw.get("npu_verify", "")
+    g.append(("相册 AI 加速（NPU）", "PASS" if npu_ok else "WARN",
+              "NPU_READY（相册人脸/属性识别走 NPU）" if npu_ok else "NPU 未就绪，相册 AI 回退 CPU"))
+    groups["八、飞牛应用适配（影视 / 相册）"] = g
+
     return groups, raw
 
 
