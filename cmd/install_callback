@@ -2601,35 +2601,40 @@ fi
 #   ① 硬解驱动名不匹配（fnOS 打包缺陷）：decoder_common.ko 生成平台设备名 amvdec_*_v4l（单 m），
 #      而已装解码模块注册的驱动名是 ammvdec_*_v4l（双 m）——vdec.c 判 dev.driver==NULL 恒 -19，
 #      硬解永远打不开（vdec_init err=-19 ENODEV）。
-# ★★★ v3.9.3：置 gpu.enable=true —— 影视转码走「硬解 → 缩放 → 硬编」全硬件流水线。
+# ★★★ v6.3.8：gpu.enable 按 /dev/dri 能力决定，不再无条件 true。
 #
-# 历史背景（v3.6~v3.9.2 曾置 false）：当时有两个阻断性问题，现已全部解决：
-#   ① 硬解打不开：decoder_common.ko 用单 m 名字表（amvdec_h265_v4l），而已注册驱动是双 m
-#      （ammvdec_h265_v4l）⇒ vdec_init err=-19 ENODEV。
-#      ⇒ 已由 oes_vdec_bridge3.ko（全格式名字桥接）+ oes_vdec_fix.so（V4L2 契约修复）解决：
-#        实测 hevc_v4l2m2m 25 包 → 25 帧解码、0 错误。
-#   ② 缩放疑似绑死 scale_opencl（本机无 GPU OpenCL）⇒ 整链「系统内部错误」。
-#      ⇒ 已确证 mediasrv 在 enc 0x2 路径走的是 CPU `scale` 分支（非 scale_opencl）；
-#        HDR 链由 oes_hdr_fix.so 改写为等价 CPU 链，不再拼 OpenCL tonemap。
-#   ⇒ 两个前提都已消除，故改为 true（符合「硬件支持的必须硬解硬编、与 x86 一样无感」）。
-#
-# 安全网：若硬转码仍失败，oes_swdec_fallback.so 提供软解回退（已随本包安装）。
-# 原配置备份到 $BK/mediasrv.conf.orig，卸载自动还原。
-log "[MEDIASRV] ---- 转码流水线（gpu.enable=true：硬解+缩放+硬编）----"
+# 教训（2026-12-16）：c1278 内核用厂商 mali_kbase，没有 /dev/dri、没有 panfrost。
+#   若此时 gpu.enable=true，mediasrv 对 4K H.265 会选原生 G12B 链
+#   （V4L2 DRM PRIME decode -> Mali Vulkan scale -> HCODEC），缺 /dev/dri ⇒ errno -22
+#   ⇒ 影视报「播放出错」。所以只有 /dev/dri/renderD128 存在（C 方案在位）才开 GPU；
+#   否则保持 false，影视走软解+硬编（oes_swdec_fallback.so + oes_hwenc_redirect.so），
+#   1080p/4K 都能播。开机守卫 oes-boot-guard.sh 同口径自愈。
+log "[MEDIASRV] ---- 转码流水线（按 /dev/dri 能力决定 gpu.enable）----"
 MSC=/usr/trim/etc/mediasrv.conf
 if [ -f "$MSC" ]; then
     oes_bak "$MSC" mediasrv.conf.orig "mediasrv.conf（gpu.enable 原值）"
-    if grep -q '"gpu":' "$MSC"; then
-        # 只动 gpu.enable（cpu 段是 allowDecoding，不受影响）
-        sed -i -E 's/("gpu":\{[^}]*"enable":)false/\1true/; s/"enable":false/"enable":true/g' "$MSC"
+    if [ -e /dev/dri/renderD128 ]; then
+        if grep -q '"gpu":' "$MSC"; then
+            sed -i -E 's/("gpu":\{[^}]*"enable":)false/\1true/; s/"enable":false/"enable":true/g' "$MSC"
+        else
+            sed -i 's/}$/,"gpu":{"enable":true,"selectedGpuSequence":1,"selectedGpuList":[{"sequence":1,"vendorId":65535,"deviceId":0}]}/' "$MSC"
+        fi
+        log "[MEDIASRV] ✅ /dev/dri 在位 ⇒ gpu.enable=true（硬解+缩放+硬编）"
     else
-        # conf 尚无 gpu 段：显式写入 gpu 段并开启（hardware pipeline）
-        sed -i 's/}$/,"gpu":{"enable":true,"selectedGpuSequence":1,"selectedGpuList":[{"sequence":1,"vendorId":65535,"deviceId":0}]}/' "$MSC"
-    fi
-    if grep -q '"gpu":{"enable":true' "$MSC"; then
-        log "[MEDIASRV] ✅ gpu.enable=true 已写入（影视走硬解+硬编流水线；软解回退由 oes_swdec_fallback.so 兜底）"
-    else
-        log "[MEDIASRV][注意] 配置格式未识别，未改动；可手工编辑 $MSC 置 gpu.enable=true"
+        # 无 DRM/Vulkan（厂商栈）⇒ 关 GPU，影视走软解+硬编，避免 4K H265 走 G12B 原生链报错
+        python3 - "$MSC" <<'PYMSETCFG' 2>/dev/null
+import json, io, sys
+p = sys.argv[1]
+try:
+    d = json.load(io.open(p, encoding='utf-8'))
+except Exception:
+    d = {}
+d.setdefault('cpu', {})['allowDecoding'] = True
+d['cache'] = d.get('cache') or '/vol1/mediasrv.transcode'
+d.setdefault('gpu', {})['enable'] = False
+io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
+PYMSETCFG
+        log "[MEDIASRV] ✅ 无 /dev/dri（厂商 mali 栈）⇒ gpu.enable=false（影视软解+硬编，4K H265 可播）"
     fi
     systemctl restart mediasrv 2>/dev/null || true
     log "[MEDIASRV] mediasrv 已重启以应用配置"
@@ -3048,16 +3053,15 @@ else
     log "[MEDIAFIX][注意] 缺 lib/ 或 drop-in 模板，跳过 mediasrv 修复层"
 fi
 
-# =============================================================== 4.85 影视 GPU 开关自愈（v6.3.7）
-# 现场反馈「装完 fpk 硬件检测没了 / 硬件检测全绿但影视还是不转码」的真因：
-#   mediasrv 启动探测失败（硬编节点还没就绪）时，会把 /usr/trim/etc/mediasrv.conf
-#   回写成 gpu.enable=false。之后探针（VPU/NPU/GPU）照样全绿，但影视走软编。
-# 这里安装收尾回读：若 conf 仍是 false，重写为 true 并以 selectedGpuSequence=2
-# （指向不存在的卡号，触发 mediasrv 内部「自动挑第一张可用卡」分支）重启 mediasrv。
+# =============================================================== 4.85 影视 GPU 开关自愈（v6.3.8 按 /dev/dri 能力）
+# ★ 2026-12-16 教训：无 /dev/dri（c1278 厂商 mali 栈）时若 gpu.enable=true，
+#   mediasrv 对 4K H.265 走原生 G12B 链（DRM PRIME + Vulkan）⇒ errno -22 ⇒ 影视报错。
+#   因此这里不再无条件把 false 改 true：有 /dev/dri 才开，没有就保持软解+硬编。
 if [ -f /usr/trim/etc/mediasrv.conf ]; then
-    if ! grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' /usr/trim/etc/mediasrv.conf 2>/dev/null; then
-        log "[MEDIAFIX] mediasrv.conf gpu.enable 被回写成 false —— 重新置 true 并重启 mediasrv"
-        python3 - /usr/trim/etc/mediasrv.conf <<'PYGPUEN' 2>&1 | sed 's/^/      /' >> "$LOG_FILE"
+    if [ -e /dev/dri/renderD128 ]; then
+        if ! grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' /usr/trim/etc/mediasrv.conf 2>/dev/null; then
+            log "[MEDIAFIX] /dev/dri 在位但 gpu.enable=false —— 重新置 true 并重启 mediasrv"
+            python3 - /usr/trim/etc/mediasrv.conf <<'PYGPUEN' 2>&1 | sed 's/^/      /' >> "$LOG_FILE"
 import json, io, sys
 p = sys.argv[1]
 try:
@@ -3073,14 +3077,28 @@ g['selectedGpuList'] = [{"sequence": 2, "vendorId": 65535, "deviceId": 0}]
 io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
 print('mediasrv.conf -> gpu.enable=true / selectedGpuSequence=2')
 PYGPUEN
-        systemctl restart mediasrv 2>/dev/null
-        sleep 3
+            systemctl restart mediasrv 2>/dev/null
+            sleep 3
+        fi
+        log "[MEDIAFIX] /dev/dri 在位 ⇒ 影视 GPU 硬链：gpu enable: true ✅"
+    else
+        # 无 DRM/Vulkan：确保关 GPU，影视走软解+硬编（4K H265 实测可播）
+        if grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' /usr/trim/etc/mediasrv.conf 2>/dev/null; then
+            log "[MEDIAFIX] 无 /dev/dri ⇒ 关闭 gpu.enable 并重启 mediasrv（影视走软解+硬编）"
+            python3 - /usr/trim/etc/mediasrv.conf <<'PYGPUOFF' 2>&1 | sed 's/^/      /' >> "$LOG_FILE"
+import json, io, sys
+p = sys.argv[1]
+d = json.load(io.open(p, encoding='utf-8'))
+d.setdefault('gpu', {})['enable'] = False
+io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
+print('mediasrv.conf -> gpu.enable=false (no /dev/dri)')
+PYGPUOFF
+            systemctl restart mediasrv 2>/dev/null
+            sleep 3
+        else
+            log "[MEDIAFIX] 无 /dev/dri ⇒ 保持 gpu.enable=false（影视软解+硬编，4K H265 可播）"
+        fi
     fi
-    _ge2=$(grep -E 'gpu enable' /usr/trim/logs/mediasrv.log 2>/dev/null | tail -1)
-    case "$_ge2" in
-        *'gpu enable: true'*) log "[MEDIAFIX] 影视 GPU 加速链路：gpu enable: true ✅" ;;
-        *) log "[MEDIAFIX][注意] 影视 GPU 加速仍为 false：$_ge2（重启后 oes-boot-guard 会再自愈一次）" ;;
-    esac
 fi
 
 # [v6.3.0] 风扇控制已移除，改用独立「OES 风扇管控」App，本包不再接管热控/风扇。
@@ -4155,31 +4173,42 @@ case "$KV" in
     fi
     ;;
 esac
-# v6.3.7 gpu-enable-heal：影视 GPU 加速开关自愈。
-#   mediasrv 开机探测时硬编节点尚未就绪 ⇒ 会把 mediasrv.conf 回写成 gpu.enable=false，
-#   之后探针全绿但影视走软编。等 /dev/video0 就绪 + mediasrv 起来后回读，
-#   仍是 false 就改回 true（selectedGpuSequence=2 触发自动选卡）并重启 mediasrv。
+# v6.3.8 gpu-enable-heal：影视 GPU 开关自愈——【按 /dev/dri 能力决定，不再无条件开】
+#   ★ 教训（2026-12-16）：c1278 内核无 panfrost、无 /dev/dri。若强行 gpu.enable=true，
+#     mediasrv 对 4K H.265 会选原生 G12B 链（DRM PRIME + Vulkan scale），
+#     缺 /dev/dri ⇒ errno -22 ⇒ 影视报错「播放出错」。此时必须保持 gpu.enable=false
+#     走软解+硬编。只有 /dev/dri/renderD128 存在（C 方案在位）才把 GPU 开关打开。
 _gpi=0
 while [ "$_gpi" -lt 30 ] && [ ! -c /dev/video0 ]; do sleep 2; _gpi=$((_gpi+1)); done
 sleep 5
 _c=/usr/trim/etc/mediasrv.conf
-if [ -f "$_c" ] && ! grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' "$_c" 2>/dev/null; then
-    python3 - "$_c" <<'PY' 2>/dev/null
+if [ -e /dev/dri/renderD128 ]; then
+    # C 方案在位（有 DRM/Vulkan）⇒ 开 GPU 原生硬链
+    if [ -f "$_c" ] && ! grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' "$_c" 2>/dev/null; then
+        python3 - "$_c" <<'PY' 2>/dev/null
 import json, io, sys
 p = sys.argv[1]
-try:
-    d = json.load(io.open(p, encoding='utf-8'))
-except Exception:
-    d = {}
-d.setdefault('cpu', {})['allowDecoding'] = True
-d['cache'] = d.get('cache') or '/vol1/mediasrv.transcode'
+d = json.load(io.open(p, encoding='utf-8'))
 g = d.setdefault('gpu', {})
 g['enable'] = True
 g['selectedGpuSequence'] = 2
 g['selectedGpuList'] = [{"sequence": 2, "vendorId": 65535, "deviceId": 0}]
 io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
 PY
-    systemctl restart mediasrv 2>/dev/null
+        systemctl restart mediasrv 2>/dev/null
+    fi
+else
+    # 无 /dev/dri（厂商 mali_kbase 栈）⇒ 必须关 GPU，影视走软解+硬编，否则 4K 报错
+    if [ -f "$_c" ] && grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' "$_c" 2>/dev/null; then
+        python3 - "$_c" <<'PY' 2>/dev/null
+import json, io, sys
+p = sys.argv[1]
+d = json.load(io.open(p, encoding='utf-8'))
+d.setdefault('gpu', {})['enable'] = False
+io.open(p, 'w', encoding='utf-8').write(json.dumps(d, ensure_ascii=False))
+PY
+        systemctl restart mediasrv 2>/dev/null
+    fi
 fi
 exit 0
 BGUARD
