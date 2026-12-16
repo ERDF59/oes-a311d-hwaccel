@@ -178,12 +178,21 @@ def collect():
 
     # ---------- 7. 桌面面板 / 前端注入 ----------
     rc, svc = run("systemctl is-active oes-panel.service", 15)
-    rc2, www = run("ls -d /usr/trim/www*-oes* /usr/trim/www/*-oes* 2>/dev/null | head -5", 15)
+    # ★ v6.3.8：前端注入是改 chunk 文件名（-oesNN 后缀），不是改目录名。
+    #   旧判据找 www*-oes* 目录，永远是空的 ⇒ 误报「未检出注入目录」。
+    #   改看 assets 里的 *-oesNN.js 数量 + oes-www-patch.log 的实际结论。
+    rc2, www = run("ls /usr/trim/www/assets/*-oes*.js 2>/dev/null | head -3", 15)
+    rc3, wwwlog = run("tail -1 /var/log/oes-www-patch.log 2>/dev/null", 15)
     g = []
     g.append(("面板服务", "PASS" if svc.strip() == "active" else "WARN",
               "oes-panel.service = " + (svc.strip() or "未知")))
-    g.append(("前端注入", "PASS" if www.strip() else "WARN",
-              www.strip() or "未检出注入目录（fnOS 升级后可能需重注）"))
+    www_ok = bool(www.strip())
+    g.append(("前端注入", "PASS" if www_ok else "WARN",
+              ("已注入 %s …（chunk -oesNN）" % www.strip().splitlines()[0].split("/")[-1]) if www_ok
+              else "未检出 -oesNN chunk（fnOS 升级后可能需重注）"))
+    if wwwlog.strip():
+        g.append(("前端注入日志", "PASS" if ("注入态" in wwwlog and "符号齐全" in wwwlog) else "INFO",
+                  wwwlog.strip()[-100:]))
     groups["七、面板与前端注入"] = g
 
     # ---------- 8. 飞牛应用适配：影视 / 相册 ----------
