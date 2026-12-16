@@ -216,16 +216,28 @@ def collect():
         g.append((label, "PASS" if ok else "WARN",
                   "运行中" if ok else "未发现 %s 进程" % pat))
     # 影视硬解/硬编注入链：mediasrv 进程的 LD_PRELOAD 是否真的挂上
-    rc, mpid = run("pidof mediasrv | awk '{print $1}'", 10)
+    # ★ v6.3.8：进程名不是 mediasrv —— mediasrv 由 oes-mediasrv-run 包着跑
+    #   （真实命令行是 ld-linux... /usr/trim/bin/mediasrv），pidof mediasrv 取不到 PID，
+    #   导致这里曾误报「影视走软解」。改用 systemd 的 MainPID；并以 /proc/<pid>/maps
+    #   为准（maps 证明 .so 真的被映射进进程，比 environ 里的 LD_PRELOAD 更权威）。
+    rc, mpid = run("systemctl show -p MainPID --value mediasrv", 10)
+    mpid = mpid.strip()
+    if not mpid or not mpid.isdigit() or mpid == "0":
+        rc, mpid = run("pgrep -f '/usr/trim/bin/mediasrv' | head -1", 10)
+        mpid = mpid.strip()
     chain = ""
-    if mpid.strip():
-        rc, chain = run("tr '\\0' '\\n' < /proc/%s/environ 2>/dev/null | grep '^LD_PRELOAD='" % mpid.strip(), 10)
-    has_dec = "oes_hwdec_inject" in chain
-    has_enc = "oes_hwenc_redirect" in chain
+    maps = ""
+    if mpid.isdigit():
+        rc, chain = run("tr '\\0' '\\n' < /proc/%s/environ 2>/dev/null | strings | grep '^LD_PRELOAD='" % mpid, 10)
+        rc, maps = run("grep -oE '/usr/local/oes-hwaccel/lib/oes_[a-z_]*\\.so' /proc/%s/maps 2>/dev/null | sort -u" % mpid, 10)
+    has_dec = "oes_hwdec_inject" in chain or "oes_hwdec_inject" in maps
+    has_enc = "oes_hwenc_redirect" in chain or "oes_hwenc_redirect" in maps
     g.append(("影视硬解注入链", "PASS" if has_dec else "WARN",
-              "已挂 oes_hwdec_inject" if has_dec else "mediasrv 未挂 oes_hwdec_inject（影视走软解）"))
+              ("已挂 oes_hwdec_inject（进程 %s，maps 实测）" % mpid) if has_dec
+              else "mediasrv 未挂 oes_hwdec_inject（影视走软解）"))
     g.append(("影视硬编重定向", "PASS" if has_enc else "WARN",
-              "已挂 oes_hwenc_redirect" if has_enc else "mediasrv 未挂 oes_hwenc_redirect（影视软编）"))
+              ("已挂 oes_hwenc_redirect（进程 %s，maps 实测）" % mpid) if has_enc
+              else "mediasrv 未挂 oes_hwenc_redirect（影视软编）"))
     npu_ok = "VERDICT=NPU_READY" in raw.get("npu_verify", "")
     g.append(("相册 AI 加速（NPU）", "PASS" if npu_ok else "WARN",
               "NPU_READY（相册人脸/属性识别走 NPU）" if npu_ok else "NPU 未就绪，相册 AI 回退 CPU"))
