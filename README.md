@@ -1,5 +1,13 @@
 # oes-a311d-hwaccel
 
+> ## ⚠️ 4K H.265 播放：无 /dev/dri 时必须走软解
+>
+> 本机（c1278 + 厂商 mali_kbase）没有 `/dev/dri`。`gpu.enable=true` 会让飞牛影视对
+> 4K H.265 走原生 G12B 链（DRM PRIME + Vulkan），报 `errno -22`「播放出错」。
+> v6.3.8 起 `gpu.enable` 按 `/dev/dri` 能力自动决定：无 DRM 时为 `false`（软解+硬编，4K 可播）；
+> 有 DRM（C 方案）时为 `true`（原生硬解）。详见
+> [4K 播放报错与 GPU 开关](docs/4K播放报错-按DRI决定GPU开关.md)。
+
 > ## ⚠️ 安装必须用网页，不要用手机 App
 >
 > **用电脑浏览器打开 `http://<NAS-IP>:5666` → 应用中心 → 手动安装 → 选 fpk。**
